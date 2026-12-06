@@ -1,5 +1,5 @@
 # -- version --
-__version__ = (2, 8, 5)
+__version__ = (2, 8, 6)
 # -- version --
 
 # meta developer: @Itachi_Uchiha_sss
@@ -824,8 +824,11 @@ class DotaStatsMod(loader.Module):
             avatar_html = ""
             avatar_url = str(profile.get("avatarfull") or profile.get("avatarmedium") or "")
             if avatar_url.startswith(("http://", "https://")):
-                avatar_html = f'<img src="{escape(avatar_url, quote=True)}"/>'
-
+                avatar_html = (
+                    "<blockquote>"
+                    f'<img src="{escape(avatar_url, quote=True)}"/>'
+                    "</blockquote>"
+                )
             history_inner = ""
             if self._rich_enabled():
                 history, total = await self._get_nick_history(pid, raw_name)
