@@ -1,5 +1,5 @@
 # -- version --
-__version__ = (2, 9, 0)
+__version__ = (2, 9, 1)
 # -- version --
 
 # meta developer: @Itachi_Uchiha_sss
@@ -2157,13 +2157,13 @@ class DotaStatsMod(loader.Module):
         )
         loading = (
             "<h2><tg-emoji emoji-id=5454014806950429357>⚔️</tg-emoji> Личные встречи</h2>"
-            "<p>Собираю данные матчей, это может занять до минуты…</p>"
+            "<p>Собираю данные матчей, это может занять до двух или трёх минут…</p>"
             + self._rich_close_row(sid)
         )
         await self._rich_open(message, sid, loading)
 
         try:
-            data = await self._collect_vs_data(my_id, other_id, limit=40)
+            data = await self._collect_vs_data(my_id, other_id, limit=200)
         except Exception as e:
             await self._rich_show(
                 sid,
