@@ -1,5 +1,5 @@
 # -- version --
-__version__ = (2, 8, 6)
+__version__ = (2, 9, 0)
 # -- version --
 
 # meta developer: @Itachi_Uchiha_sss
@@ -14,6 +14,7 @@ import time
 import asyncio
 from html import escape
 import re
+import secrets
 
 API_URL = "https://api.opendota.com/api"
 
@@ -169,6 +170,7 @@ class DotaStatsMod(loader.Module):
     def __init__(self):
         self._pages_cache = {}
         self._vs_cache = {}
+        self._rich_sessions = {}
         self.config = loader.ModuleConfig(
             loader.ConfigValue(
                 "PLAYER_ID",
@@ -535,6 +537,7 @@ class DotaStatsMod(loader.Module):
             "Largo": '<tg-emoji emoji-id="6269259626194150042">🐸</tg-emoji>',
             "Kez": '<tg-emoji emoji-id="5442844181129104405">🤩</tg-emoji>',
             "Ringmaster": '<tg-emoji emoji-id="6269209104493845341">🤡</tg-emoji>',
+            "Bex & Bogg": '<tg-emoji emoji-id="5249071989926175994">⭐️</tg-emoji>'
         }
 
         self.item_emojis_norm = {self._norm_item_name(k): v for k, v in self.item_emojis.items()}
@@ -576,6 +579,37 @@ class DotaStatsMod(loader.Module):
         except Exception as e:
             print(f"[DotaStats] Ошибка загрузки предметов: {e}")
             self.items = {}
+
+    # ---------- режим игры (ранговая / не ранговая) ----------
+    GAME_MODES = {
+        1: "All Pick", 2: "Captains Mode", 3: "Random Draft", 4: "Single Draft",
+        5: "All Random", 8: "Reverse Captains Mode", 11: "Mid Only", 12: "Least Played",
+        13: "Limited Heroes", 16: "Captains Draft", 17: "Balanced Draft", 18: "Ability Draft",
+        20: "All Random Deathmatch", 21: "1v1 Mid", 22: "All Pick", 23: "Turbo",
+        24: "Mutation", 25: "Coaches Challenge",
+    }
+    LOBBY_TYPES = {
+        0: "Не ранговая", 1: "Тренировка", 2: "Турнир", 3: "Обучение", 4: "Против ботов",
+        8: "1v1 Мид", 9: "Battle Cup",
+    }
+    RANKED_LOBBIES = (5, 6, 7)  # 7 - ранговый подбор, 5/6 - старые рейтинговые лобби
+    RANKED_ICON = '<tg-emoji emoji-id="5456498809875995940">🏆</tg-emoji>'
+
+    def _format_game_mode(self, game_mode, lobby_type):
+        """'🏆 Ранговая · All Pick' / 'Не ранговая · Turbo'. None, если OpenDota не отдал данные."""
+        if game_mode is None and lobby_type is None:
+            return None
+
+        parts = []
+        if lobby_type in self.RANKED_LOBBIES:
+            parts.append(f"{self.RANKED_ICON} Ранговая")
+        elif lobby_type is not None:
+            parts.append(self.LOBBY_TYPES.get(lobby_type, "Не ранговая"))
+
+        if game_mode:
+            parts.append(self.GAME_MODES.get(game_mode, f"Режим #{game_mode}"))
+
+        return " · ".join(parts) if parts else None
 
     def _format_match_time(self, start_time: int) -> str:
         try:
@@ -882,6 +916,9 @@ class DotaStatsMod(loader.Module):
         if not pid:
             return await utils.answer(message, '<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Не задан Steam ID')
 
+        if self._rich_enabled():
+            return await self._rich_run(message, self._rich_dota(message, pid, "Нет данных матчей"))
+
         try:
             matches = await self._fetch_player_matches_async(pid, limit=40)
             if not matches:
@@ -928,6 +965,12 @@ class DotaStatsMod(loader.Module):
             pid = raw_id - 76561197960265728
         else:
             pid = raw_id
+
+        if self._rich_enabled():
+            return await self._rich_run(
+                message,
+                self._rich_dota(message, pid, "Нет данных матчей (профиль скрыт или нет игр)"),
+            )
 
         try:
             matches = await self._fetch_player_matches_async(pid, limit=40)
@@ -1271,6 +1314,8 @@ class DotaStatsMod(loader.Module):
                 "duration": match_data.get("duration", 0),
                 "start_time": match_data.get("start_time", 0),
                 "my_rank": my_p.get("rank_tier"),
+                "game_mode": match_data.get("game_mode", m.get("game_mode")),
+                "lobby_type": match_data.get("lobby_type", m.get("lobby_type")),
             }
 
             if same_team:
@@ -1336,6 +1381,8 @@ class DotaStatsMod(loader.Module):
 
                 rank_str = self._format_rank(m.get("my_rank"))
                 rank_line = f"Ранг: {rank_str}\n" if rank_str else ""
+                mode_str = self._format_game_mode(m.get("game_mode"), m.get("lobby_type"))
+                mode_line = f"Режим игры: {mode_str}\n" if mode_str else ""
 
                 text += (
                     f"<blockquote>"
@@ -1343,6 +1390,7 @@ class DotaStatsMod(loader.Module):
                     f"Ты: {my_icon} {m['my_hero']} — {m['my_kda']}\n"
                     f"Он: {other_icon} {m['other_hero']} — {m['other_kda']}\n"
                     f"{rank_line}"
+                    f"{mode_line}"
                     f"{win}\n"
                     f'Время: {match_time} | <tg-emoji emoji-id="5375363394436109945">🕖</tg-emoji> {duration}'
                     f"</blockquote>\n\n"
@@ -1435,6 +1483,9 @@ class DotaStatsMod(loader.Module):
             return await utils.answer(message, '<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Не задан PLAYER_ID')
         if not args or not args.isdigit():
             return await utils.answer(message, "Используй: .vs <account_id противника>")
+
+        if self._rich_enabled():
+            return await self._rich_run(message, self._rich_vs(message, my_raw, args))
 
         try:
             my_id = self._to_account_id(int(my_raw))
@@ -1607,9 +1658,13 @@ class DotaStatsMod(loader.Module):
             else:
                 dire.append(line)
 
+        mode_str = self._format_game_mode(match_data.get("game_mode"), match_data.get("lobby_type"))
+        mode_line = f"Режим игры: {mode_str}\n" if mode_str else ""
+
         return (
             f'<blockquote><tg-emoji emoji-id="5217703082099498813">🤬</tg-emoji> Матч <code>{match_id}</code>\n'
             f'<tg-emoji emoji-id="5373236586760651455">⏱️</tg-emoji> Длительность: <code>{duration}</code>\n'
+            f"{mode_line}"
             f"Результат: {result}\n\n"
             f'<tg-emoji emoji-id="5368338090660209672">🌿</tg-emoji> Radiant:\n' + "\n".join(radiant) +
             f'\n\n<tg-emoji emoji-id="5397751602956239123">🔥</tg-emoji> Dire:\n' + "\n".join(dire) +
@@ -1646,7 +1701,7 @@ class DotaStatsMod(loader.Module):
         loser_idx = _best([j for j, pl in enumerate(players) if not _won(pl)])
         mvp_text = ""
         loser_text = ""
-        icon_budget = [60]  # максимум премиум-эмодзи предметов на всё сообщение
+        icon_budget = [60]  
 
         for idx, p in enumerate(players):
             hero_name = self.heroes.get(p["hero_id"], f"Unknown({p['hero_id']})")
@@ -1824,6 +1879,9 @@ class DotaStatsMod(loader.Module):
                 f' · <tg-time unix="{int(start_time)}" format="r">недавно</tg-time></p>'
             )
 
+        mode_str = self._format_game_mode(match_data.get("game_mode"), match_data.get("lobby_type"))
+        mode_html = f"<br/>Режим игры: <b>{mode_str}</b>" if mode_str else ""
+
         winner_icon = (
             '<tg-emoji emoji-id=5368338090660209672>🌿</tg-emoji>'
             if radiant_win
@@ -1834,6 +1892,7 @@ class DotaStatsMod(loader.Module):
             f"<h2><tg-emoji emoji-id=5217703082099498813>🤬</tg-emoji>Матч<tg-emoji emoji-id=5217703082099498813>🤬</tg-emoji> <code>{escape(str(match_id))}</code></h2>"
             f"<aside>{winner_icon} {'Radiant' if radiant_win else 'Dire'} Победа"
             f"<br/>Счёт: <b>{radiant_score} : {dire_score}</b>"
+            f"{mode_html}"
             f'<cite><tg-emoji emoji-id=5373236586760651455>⏱️</tg-emoji> Длительность {duration}</cite></aside>'
             + time_line
             + mvp_text
@@ -1858,6 +1917,338 @@ class DotaStatsMod(loader.Module):
             + self._btn_row(self._copy_btn("<tg-emoji emoji-id=5408946052961170713>📋</tg-emoji> Скопировать ID матча", str(match_id)))
         )
 
+
+    RICH_PREFIX = "odp"
+    RICH_TTL = 24 * 60 * 60 
+    RICH_PER_PAGE = 5
+    RICH_WIN = '<tg-emoji emoji-id="5429381339851796035">✅</tg-emoji> Победа'
+    RICH_LOSE = '<tg-emoji emoji-id="5352703271536454445">❌</tg-emoji> Поражение'
+    RICH_CLOCK = '<tg-emoji emoji-id="5375363394436109945">🕖</tg-emoji>'
+    RICH_VS_MODES = (
+        ("against", "<tg-emoji emoji-id=5454014806950429357>⚔️</tg-emoji> Против", "<tg-emoji emoji-id=5454014806950429357>⚔️</tg-emoji> Личные встречи — против"),
+        ("together", "<tg-emoji emoji-id=5269402556924180806>🤝</tg-emoji> Вместе", "<tg-emoji emoji-id=5269402556924180806>🤝</tg-emoji> Личные встречи — вместе"),
+        ("all", "<tg-emoji emoji-id=5408830063074365909>🎮</tg-emoji> Все", "<tg-emoji emoji-id=5408830063074365909>🎮</tg-emoji> Личные встречи — все"),
+    )
+
+    # ---------- сессии ----------
+    def _rich_purge(self):
+        now = time.time()
+        for sid in [k for k, v in self._rich_sessions.items() if now - v["created"] > self.RICH_TTL]:
+            self._rich_sessions.pop(sid, None)
+
+    def _rich_new_session(self, kind: str, **data) -> str:
+        self._rich_purge()
+        sid = secrets.token_hex(4)
+        self._rich_sessions[sid] = {
+            "kind": kind,
+            "page": 0,
+            "form": None,
+            "created": time.time(),
+            "lock": asyncio.Lock(),
+            **data,
+        }
+        return sid
+
+    async def _rich_open(self, message, sid: str, html: str):
+        form = await self.inline.form(
+            "",
+            message,
+            reply_markup=[[{"text": "\u00ad", "callback": self._noop}]],
+            rich_message=html,
+            ttl=self.RICH_TTL,
+            silent=True,
+        )
+        if not form:
+            self._rich_sessions.pop(sid, None)
+            raise RuntimeError("не удалось создать inline-форму")
+        self._rich_sessions[sid]["form"] = form
+
+        await asyncio.sleep(0.3)
+        try:
+            await form.edit(rich_message=html)
+        except Exception as e:
+            if type(e).__name__ != "MessageNotModifiedError" and "not modified" not in str(e).lower():
+                print(f"[DotaStats] Не удалось убрать скрытую кнопку: {e}")
+        return form
+
+    async def _rich_show(self, sid: str, html: str = None):
+        session = self._rich_sessions.get(sid)
+        if not session or not session["form"]:
+            return
+        try:
+            await session["form"].edit(
+                rich_message=html if html is not None else self._rich_render(sid)
+            )
+        except Exception as e:
+            if type(e).__name__ == "MessageNotModifiedError" or "not modified" in str(e).lower():
+                return
+            raise
+
+    async def _rich_run(self, message, coro):
+        try:
+            return await coro
+        except Exception as e:
+            return await self._rich(message, self._rich_note(f"Ошибка: {escape(str(e))}"))
+
+    # ---------- кнопки ----------
+    def _rich_cb(self, sid: str, label: str, action: str, arg=None, style: str = "primary") -> str:
+        data = f"{self.RICH_PREFIX}:{sid}:{action}" + (f":{arg}" if arg is not None else "")
+        return self._tg_btn(label, "callback_data", style, data=data)
+
+    def _rich_nav_row(self, sid: str, page: int, total: int, prev_label: str, next_label: str) -> str:
+        return self._btn_row(
+            self._rich_cb(sid, prev_label, "prev"),
+            self._rich_cb(sid, f"{page + 1}/{total}", "noop"),
+            self._rich_cb(sid, next_label, "next"),
+        )
+
+    def _rich_close_row(self, sid: str) -> str:
+        return self._btn_row(self._rich_cb(sid, "<tg-emoji emoji-id=5206226474218040255>✖️</tg-emoji> Закрыть", "close", style="danger"))
+
+    # ---------- контент ----------
+    def _rich_match_block(self, title: str, rows) -> str:
+        body = "".join(f"<tr><td>{key}</td><td>{value}</td></tr>" for key, value in rows)
+        return (
+            f"<blockquote><p><b>{title}</b></p>"
+            f"<table bordered compact>{body}</table></blockquote>"
+        )
+
+    def _rich_dota_pages(self, matches) -> list:
+        pages = []
+        for i in range(0, len(matches), self.RICH_PER_PAGE):
+            chunk = matches[i:i + self.RICH_PER_PAGE]
+            html = (
+                '<h2><tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji> '
+                f"Последние {len(matches)} игр</h2>"
+            )
+            for m in chunk:
+                hero_name = self.heroes.get(m["hero_id"], f"Unknown({m['hero_id']})")
+                hero_icon = self.hero_emojis.get(hero_name, "")
+                when = self._format_match_time(m.get("start_time", 0))
+                duration = m.get("duration")
+                if duration:
+                    when += f" | {self.RICH_CLOCK} {duration // 60}:{duration % 60:02d}"
+                rows = [
+                    ("Герой", f"{hero_icon} {escape(hero_name)}"),
+                    ("KDA", f"<code>{m['kills']}/{m['deaths']}/{m['assists']}</code>"),
+                    ("Итог", self.RICH_WIN if self.is_win(m) else self.RICH_LOSE),
+                ]
+                mode_str = self._format_game_mode(m.get("game_mode"), m.get("lobby_type"))
+                if mode_str:
+                    rows.append(("Режим игры", mode_str))
+                rank = self._format_rank(m.get("average_rank"))
+                if rank:
+                    rows.append(("Ранг игры", rank))
+                rows.append(("Время", when))
+                html += self._rich_match_block(f"Матч <code>{m['match_id']}</code>", rows)
+            pages.append(html)
+        return pages
+
+    def _rich_vs_pages(self, data, mode: str) -> list:
+        matches = {"against": data["against"], "together": data["together"]}.get(mode, data["matches"])
+        title = next(t for key, _, t in self.RICH_VS_MODES if key == mode)
+
+        head = f"<h2>{title}</h2>"
+        total = len(matches)
+        if total == 0:
+            return [head + "<p>Матчей не найдено</p>"]
+
+        wins = sum(1 for m in matches if m["my_win"])
+        wr = round(wins / total * 100, 1)
+        stats = (
+            "<table bordered compact><tr>"
+            f'<th align="center"><tg-emoji emoji-id="5408830063074365909">🎮</tg-emoji> Всего<br>{total}</th>'
+            f'<th align="center"><tg-emoji emoji-id="5429381339851796035">✅</tg-emoji> Побед<br>{wins}</th>'
+            f'<th align="center"><tg-emoji emoji-id="5465225015190367274">👎</tg-emoji> Поражений<br>{total - wins}</th>'
+            f'<th align="center"><tg-emoji emoji-id="5429651785352501917">↗️</tg-emoji> Винрейт<br>{wr}%</th>'
+            "</tr></table>"
+        )
+
+        pages = []
+        for i in range(0, total, self.RICH_PER_PAGE):
+            html = head + stats
+            for m in matches[i:i + self.RICH_PER_PAGE]:
+                my_icon = self.hero_emojis.get(m["my_hero"], "")
+                other_icon = self.hero_emojis.get(m["other_hero"], "")
+                duration = m["duration"]
+                when = (
+                    f"{self._format_match_time(m.get('start_time', 0))}"
+                    f" | {self.RICH_CLOCK} {duration // 60}:{duration % 60:02d}"
+                )
+                rows = [
+                    ("Ты", f"{my_icon} {escape(m['my_hero'])} — <code>{m['my_kda']}</code>"),
+                    ("Он", f"{other_icon} {escape(m['other_hero'])} — <code>{m['other_kda']}</code>"),
+                ]
+                rank = self._format_rank(m.get("my_rank"))
+                if rank:
+                    rows.append(("Ранг", rank))
+                rows.append(("Итог", self.RICH_WIN if m["my_win"] else self.RICH_LOSE))
+                mode_str = self._format_game_mode(m.get("game_mode"), m.get("lobby_type"))
+                if mode_str:
+                    rows.append(("Режим игры", mode_str))
+                rows.append(("Время", when))
+                html += self._rich_match_block(f"Матч <code>{m['match_id']}</code>", rows)
+            pages.append(html)
+        return pages
+
+    def _rich_vs_pages_cached(self, session: dict) -> list:
+        mode = session["mode"]
+        if mode not in session["pages"]:
+            session["pages"][mode] = self._rich_vs_pages(session["data"], mode)
+        return session["pages"][mode]
+
+    def _rich_render(self, sid: str) -> str:
+        session = self._rich_sessions[sid]
+        page = session["page"]
+
+        if session["kind"] == "dota":
+            pages = session["pages"]
+            return (
+                pages[page]
+                + self._rich_nav_row(sid, page, len(pages), "<tg-emoji emoji-id=5469982030773120950>⏪</tg-emoji> Назад", "Вперёд <tg-emoji emoji-id=5469715085670772857>⏩</tg-emoji>")
+                + self._btn_row(
+                    self._url_btn("<tg-emoji emoji-id=5429651785352501917>↗️</tg-emoji> Профиль OpenDota", self._player_opendota_url(session["player_id"]), "success")
+                )
+                + self._rich_close_row(sid)
+            )
+
+        pages = self._rich_vs_pages_cached(session)
+        mode_row = self._btn_row(
+            *[
+                self._rich_cb(sid, label, "mode", key, style="danger" if session["mode"] == key else "primary")
+                for key, label, _ in self.RICH_VS_MODES
+            ]
+        )
+        return (
+            pages[page]
+            + mode_row
+            + self._rich_nav_row(sid, page, len(pages), "<tg-emoji emoji-id=5469982030773120950>⏪</tg-emoji>", "<tg-emoji emoji-id=5469715085670772857>⏩</tg-emoji>")
+            + self._btn_row(
+                self._url_btn("<tg-emoji emoji-id=5429651785352501917>↗️</tg-emoji>Противник", self._player_opendota_url(session["other_id"]), "success"),
+                self._url_btn("<tg-emoji emoji-id=5818715087237549366>👤</tg-emoji> Мой профиль", self._player_opendota_url(session["my_id"]), "success"),
+            )
+            + self._rich_close_row(sid)
+        )
+
+    # ---------- команды ----------
+    async def _rich_dota(self, message, pid, empty_text: str):
+        matches = await self._fetch_player_matches_async(pid, limit=40)
+        if not matches:
+            return await self._rich(message, self._rich_note(empty_text))
+
+        sid = self._rich_new_session(
+            "dota",
+            pages=self._rich_dota_pages(matches),
+            player_id=str(pid),
+        )
+        await self._rich_open(message, sid, self._rich_render(sid))
+
+    async def _rich_vs(self, message, my_raw, args):
+        my_id = self._to_account_id(int(my_raw))
+        other_id = self._to_account_id(int(args.strip()))
+
+        sid = self._rich_new_session(
+            "vs",
+            my_id=my_id,
+            other_id=other_id,
+            mode="against",
+            data=None,
+            pages={},
+        )
+        loading = (
+            "<h2><tg-emoji emoji-id=5454014806950429357>⚔️</tg-emoji> Личные встречи</h2>"
+            "<p>Собираю данные матчей, это может занять до минуты…</p>"
+            + self._rich_close_row(sid)
+        )
+        await self._rich_open(message, sid, loading)
+
+        try:
+            data = await self._collect_vs_data(my_id, other_id, limit=40)
+        except Exception as e:
+            await self._rich_show(
+                sid,
+                self._rich_note(f"Ошибка: {escape(str(e))}") + self._rich_close_row(sid),
+            )
+            return
+
+        session = self._rich_sessions.get(sid)
+        if not session:  # форму закрыли, пока шёл сбор данных
+            return
+
+        if not data["matches"]:
+            await self._rich_show(
+                sid,
+                self._rich_note(f"Не найдено матчей с игроком <code>{other_id}</code>")
+                + self._rich_close_row(sid),
+            )
+            return
+
+        session["data"] = data
+        await self._rich_show(sid)
+
+    # ---------- обработчик нажатий ----------
+    @loader.callback_handler()
+    async def odota_callback_handler(self, call):
+        data = getattr(call, "data", None)
+        if not isinstance(data, str) or not data.startswith(self.RICH_PREFIX + ":"):
+            return
+
+        _, sid, action, *rest = (data.split(":", 3) + [None, None])[:4]
+        arg = rest[0] if rest else None
+
+        if action == "noop":
+            return await call.answer()
+
+        session = self._rich_sessions.get(sid)
+        if not session or not session["form"]:
+            return await call.answer("Сообщение устарело, вызови команду заново", alert=True)
+
+        if action == "close":
+            self._rich_sessions.pop(sid, None)
+            try:
+                await session["form"].delete()
+            except Exception as e:
+                return await call.answer(f"Не получилось удалить сообщение: {e}", alert=True)
+            return
+
+        async with session["lock"]:
+            if session["kind"] == "vs" and session.get("data") is None:
+                return await call.answer("Данные ещё загружаются…")
+
+            if session["kind"] == "dota":
+                total = len(session["pages"])
+            else:
+                total = len(self._rich_vs_pages_cached(session))
+
+            toast = None
+            if action == "prev":
+                if session["page"] <= 0:
+                    toast = "Это первая страница"
+                else:
+                    session["page"] -= 1
+            elif action == "next":
+                if session["page"] >= total - 1:
+                    toast = "Это последняя страница"
+                else:
+                    session["page"] += 1
+            elif action == "mode" and session["kind"] == "vs":
+                if arg == session["mode"]:
+                    toast = "Этот режим уже выбран"
+                elif arg in {key for key, _, _ in self.RICH_VS_MODES}:
+                    session["mode"] = arg
+                    session["page"] = 0
+            else:
+                return await call.answer()
+
+            if toast:
+                return await call.answer(toast)
+
+            try:
+                await self._rich_show(sid)
+            except Exception as e:
+                return await call.answer(f"Ошибка: {e}", alert=True)
+            await call.answer()
+
     def _build_pages(self, matches):
         pages = []
         per_page = 5
@@ -1865,7 +2256,7 @@ class DotaStatsMod(loader.Module):
         for i in range(0, len(matches), per_page):
             chunk = matches[i:i+per_page]
 
-            text = '<b><tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>Последние 40 игр<tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>:</b>\n\n'
+            text = '<b><tg-emoji emoji-id=5319120041780726017>🎮</tg-emoji>Последние 40 игр<tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>:</b>\n\n'
 
             for m in chunk:
                 hero_name = self.heroes.get(m["hero_id"], f"Unknown({m['hero_id']})")
@@ -1889,12 +2280,15 @@ class DotaStatsMod(loader.Module):
 
                 rank_str = self._format_rank(m.get("average_rank"))
                 rank_line = f"Ранг игры: {rank_str}\n" if rank_str else ""
+                mode_str = self._format_game_mode(m.get("game_mode"), m.get("lobby_type"))
+                mode_line = f"Режим игры: {mode_str}\n" if mode_str else ""
 
                 text += (
                     f"<blockquote>"
                     f"<b>Матч <code>{m['match_id']}</code></b>\n"
                     f"Герой: {hero_icon} {hero_name}\n"
                     f"KDA: {kda} | {win}\n"
+                    f"{mode_line}"
                     f"{rank_line}"
                     f"Время: {match_time}{duration_str}"
                     f"</blockquote>\n\n"
