@@ -1,5 +1,5 @@
 # -- version --
-__version__ = (2, 8, 6)
+__version__ = (2, 9, 0)
 # -- version --
 
 # meta developer: @Itachi_Uchiha_sss
@@ -535,6 +535,7 @@ class DotaStatsMod(loader.Module):
             "Largo": '<tg-emoji emoji-id="6269259626194150042">🐸</tg-emoji>',
             "Kez": '<tg-emoji emoji-id="5442844181129104405">🤩</tg-emoji>',
             "Ringmaster": '<tg-emoji emoji-id="6269209104493845341">🤡</tg-emoji>',
+            "Bex & Bogg": '<tg-emoji emoji-id="5249071989926175994">⭐</tg-emoji>'
         }
 
         self.item_emojis_norm = {self._norm_item_name(k): v for k, v in self.item_emojis.items()}
@@ -576,6 +577,37 @@ class DotaStatsMod(loader.Module):
         except Exception as e:
             print(f"[DotaStats] Ошибка загрузки предметов: {e}")
             self.items = {}
+
+    # ---------- режим игры (ранговая / не ранговая) ----------
+    GAME_MODES = {
+        1: "All Pick", 2: "Captains Mode", 3: "Random Draft", 4: "Single Draft",
+        5: "All Random", 8: "Reverse Captains Mode", 11: "Mid Only", 12: "Least Played",
+        13: "Limited Heroes", 16: "Captains Draft", 17: "Balanced Draft", 18: "Ability Draft",
+        20: "All Random Deathmatch", 21: "1v1 Mid", 22: "All Pick", 23: "Turbo",
+        24: "Mutation", 25: "Coaches Challenge",
+    }
+    LOBBY_TYPES = {
+        0: "Не ранговая", 1: "Тренировка", 2: "Турнир", 3: "Обучение", 4: "Против ботов",
+        8: "1v1 Мид", 9: "Battle Cup",
+    }
+    RANKED_LOBBIES = (5, 6, 7)  # 7 - ранговый подбор, 5/6 - старые рейтинговые лобби
+    RANKED_ICON = '<tg-emoji emoji-id="5456498809875995940">🏆</tg-emoji>'
+
+    def _format_game_mode(self, game_mode, lobby_type):
+        """'🏆 Ранговая · All Pick' / 'Не ранговая · Turbo'. None, если OpenDota не отдал данные."""
+        if game_mode is None and lobby_type is None:
+            return None
+
+        parts = []
+        if lobby_type in self.RANKED_LOBBIES:
+            parts.append(f"{self.RANKED_ICON} Ранговая")
+        elif lobby_type is not None:
+            parts.append(self.LOBBY_TYPES.get(lobby_type, "Не ранговая"))
+
+        if game_mode:
+            parts.append(self.GAME_MODES.get(game_mode, f"Режим #{game_mode}"))
+
+        return " · ".join(parts) if parts else None
 
     def _format_match_time(self, start_time: int) -> str:
         try:
@@ -873,9 +905,9 @@ class DotaStatsMod(loader.Module):
             await self._rich(message, self._rich_note(f"Ошибка загрузки профиля: {escape(str(e))}"))
 
     @loader.command(
-        en_doc="- last 40 matches for PLAYER_ID",
-        ru_doc="- последние 40 матчей по PLAYER_ID",
-        ua_doc="- останні 40 матчів для PLAYER_ID",
+        en_doc="- last 200 matches for PLAYER_ID",
+        ru_doc="- последние 200 матчей по PLAYER_ID",
+        ua_doc="- останні 200 матчів для PLAYER_ID",
     )
     async def dota2cmd(self, message: Message):
         pid = self.config["PLAYER_ID"]
@@ -883,7 +915,7 @@ class DotaStatsMod(loader.Module):
             return await utils.answer(message, '<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Не задан Steam ID')
 
         try:
-            matches = await self._fetch_player_matches_async(pid, limit=40)
+            matches = await self._fetch_player_matches_async(pid, limit=200)
             if not matches:
                 return await utils.answer(message, '<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Нет данных матчей')
 
@@ -910,9 +942,9 @@ class DotaStatsMod(loader.Module):
             return await utils.answer(message, f"Ошибка: {e}")
 
     @loader.command(
-        en_doc="- last 40 matches (Steam64 or account_id)",
-        ru_doc="- последние 40 матчей (Steam64 или account_id)",
-        ua_doc="- останні 40 матчів (Steam64 або account_id)",
+        en_doc="- last 200 matches (Steam64 or account_id)",
+        ru_doc="- последние 200 матчей (Steam64 или account_id)",
+        ua_doc="- останні 200 матчів (Steam64 або account_id)",
     )
     async def dota2idcmd(self, message: Message):
         args = utils.get_args_raw(message)
@@ -930,7 +962,7 @@ class DotaStatsMod(loader.Module):
             pid = raw_id
 
         try:
-            matches = await self._fetch_player_matches_async(pid, limit=40)
+            matches = await self._fetch_player_matches_async(pid, limit=200)
             if not matches:
                 return await utils.answer(
                     message,
@@ -1271,6 +1303,8 @@ class DotaStatsMod(loader.Module):
                 "duration": match_data.get("duration", 0),
                 "start_time": match_data.get("start_time", 0),
                 "my_rank": my_p.get("rank_tier"),
+                "game_mode": match_data.get("game_mode", m.get("game_mode")),
+                "lobby_type": match_data.get("lobby_type", m.get("lobby_type")),
             }
 
             if same_team:
@@ -1336,6 +1370,8 @@ class DotaStatsMod(loader.Module):
 
                 rank_str = self._format_rank(m.get("my_rank"))
                 rank_line = f"Ранг: {rank_str}\n" if rank_str else ""
+                mode_str = self._format_game_mode(m.get("game_mode"), m.get("lobby_type"))
+                mode_line = f"Режим игры: {mode_str}\n" if mode_str else ""
 
                 text += (
                     f"<blockquote>"
@@ -1343,6 +1379,7 @@ class DotaStatsMod(loader.Module):
                     f"Ты: {my_icon} {m['my_hero']} — {m['my_kda']}\n"
                     f"Он: {other_icon} {m['other_hero']} — {m['other_kda']}\n"
                     f"{rank_line}"
+                    f"{mode_line}"
                     f"{win}\n"
                     f'Время: {match_time} | <tg-emoji emoji-id="5375363394436109945">🕖</tg-emoji> {duration}'
                     f"</blockquote>\n\n"
@@ -1436,22 +1473,31 @@ class DotaStatsMod(loader.Module):
         if not args or not args.isdigit():
             return await utils.answer(message, "Используй: .vs <account_id противника>")
 
+        target = message
         try:
             my_id = self._to_account_id(int(my_raw))
             other_id = self._to_account_id(int(args.strip()))
 
-            data = await self._collect_vs_data(my_id, other_id, limit=40)
+            loading = await utils.answer(
+                message,
+                '<tg-emoji emoji-id="5454014806950429357">⚔️</tg-emoji> Собираю данные матчей, это может занять несколько минут…',
+            )
+            if isinstance(loading, (list, tuple)):
+                loading = loading[0] if loading else None
+            target = loading if loading is not None else message
+
+            data = await self._collect_vs_data(my_id, other_id, limit=200)
 
             if not data["matches"]:
                 return await utils.answer(
-                    message,
+                    target,
                     f'<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Не найдено матчей с игроком <code>{other_id}</code>'
                 )
 
             pages = self._build_vs_pages(data, mode="against")
 
             msg = await utils.answer(
-                message,
+                target,
                 pages[0]["text"],
                 reply_markup=self._vs_markup(0, len(pages), my_id, other_id, mode="against"),
             )
@@ -1466,13 +1512,26 @@ class DotaStatsMod(loader.Module):
             }
 
         except Exception as e:
-            await utils.answer(message, f'<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Ошибка: {e}')
+            await utils.answer(target, f'<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Ошибка: {e}')
 
     def _get_match_data(self, match_id: str):
-        data = requests.get(f"{API_URL}/matches/{match_id}").json()
-        if "match_id" not in data:
-            raise ValueError("Матч не найден")
-        return data
+        # OpenDota без ключа пускает ~60 запросов в минуту: при лимите (429) ждём и повторяем
+        last_error = None
+        for attempt in range(4):
+            try:
+                response = requests.get(f"{API_URL}/matches/{match_id}", timeout=25)
+                if response.status_code == 429 or response.status_code >= 500:
+                    last_error = ValueError(f"OpenDota: HTTP {response.status_code}")
+                    time.sleep(2 + attempt * 3)
+                    continue
+                data = response.json()
+                if isinstance(data, dict) and "match_id" in data:
+                    return data
+                raise ValueError("Матч не найден")
+            except (requests.Timeout, requests.ConnectionError) as e:
+                last_error = e
+                time.sleep(1 + attempt)
+        raise last_error or ValueError("Матч не найден")
 
     def _format_match_text_legacy(self, match_data, match_id: str):
         duration = f"{match_data['duration'] // 60}:{match_data['duration'] % 60:02d}"
@@ -1865,7 +1924,7 @@ class DotaStatsMod(loader.Module):
         for i in range(0, len(matches), per_page):
             chunk = matches[i:i+per_page]
 
-            text = '<b><tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>Последние 40 игр<tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>:</b>\n\n'
+            text = f'<b><tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>Последние {len(matches)} игр<tg-emoji emoji-id="5319120041780726017">🎮</tg-emoji>:</b>\n\n'
 
             for m in chunk:
                 hero_name = self.heroes.get(m["hero_id"], f"Unknown({m['hero_id']})")
@@ -1889,12 +1948,15 @@ class DotaStatsMod(loader.Module):
 
                 rank_str = self._format_rank(m.get("average_rank"))
                 rank_line = f"Ранг игры: {rank_str}\n" if rank_str else ""
+                mode_str = self._format_game_mode(m.get("game_mode"), m.get("lobby_type"))
+                mode_line = f"Режим игры: {mode_str}\n" if mode_str else ""
 
                 text += (
                     f"<blockquote>"
                     f"<b>Матч <code>{m['match_id']}</code></b>\n"
                     f"Герой: {hero_icon} {hero_name}\n"
                     f"KDA: {kda} | {win}\n"
+                    f"{mode_line}"
                     f"{rank_line}"
                     f"Время: {match_time}{duration_str}"
                     f"</blockquote>\n\n"
