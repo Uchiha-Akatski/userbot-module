@@ -1,5 +1,5 @@
 # -- version --
-__version__ = (2, 9, 0)
+__version__ = (2, 10, 5)
 # -- version --
 
 # meta developer: @Itachi_Uchiha_sss
@@ -14,8 +14,27 @@ import time
 import asyncio
 from html import escape
 import re
+import logging
+
+logger = logging.getLogger(__name__)
 
 API_URL = "https://api.opendota.com/api"
+
+
+def _callback_handler(*args, **kwargs):
+    """loader.callback_handler, если он есть в этом лоадере; иначе просто функция."""
+    deco = getattr(loader, "callback_handler", None)
+    if deco:
+        return deco(*args, **kwargs)
+    return lambda f: f
+
+
+def _inline_handler(*args, **kwargs):
+    """loader.inline_handler, если он есть в этом лоадере; иначе просто функция."""
+    deco = getattr(loader, "inline_handler", None)
+    if deco:
+        return deco(*args, **kwargs)
+    return lambda f: f
 
 
 @loader.tds
@@ -25,19 +44,32 @@ class DotaStatsMod(loader.Module):
     def _rich_enabled(self) -> bool:
         return bool(self.config["rich_mode"])
 
-    async def _reply(self, message, rich, legacy):
-        """rich_mode = True — rich-формат, False — обычное HTML-сообщение как раньше."""
+    async def _reply(self, message, rich, legacy, markup=None):
+        """rich_mode = True — rich-формат (кнопки внутри html), False — обычное HTML-сообщение
+        как раньше; в этом режиме кнопки берутся из markup (inline-кнопки)."""
         if self._rich_enabled():
             html = rich() if callable(rich) else rich
+            if self.CLOSE_MARK in html:
+                # callback-кнопки аккаунт отправить не может — шлём через inline-бота (работает в любом чате)
+                sent, _err = await self._send_rich_via_inline(message, html)
+                if sent:
+                    return sent
+                html = html.replace(self.CLOSE_MARK, "")
             return await utils.answer(message, rich_message=html)
         text = legacy() if callable(legacy) else legacy
+        if markup:
+            try:
+                # держим форму живой как можно дольше, чтобы «Закрыть» работало и спустя время
+                return await utils.answer(message, text, reply_markup=markup, ttl=60 * 60 * 24 * 7)
+            except TypeError:
+                return await utils.answer(message, text, reply_markup=markup)
         return await utils.answer(message, text, parse_mode="html")
 
-    async def _rich(self, message, html: str, legacy=None):
+    async def _rich(self, message, html: str, legacy=None, markup=None):
         if legacy is None:
             m = re.fullmatch(r"<p>(.*)</p>", html, flags=re.S)
             legacy = m.group(1) if m and "<p>" not in m.group(1) else html
-        return await self._reply(message, html, legacy)
+        return await self._reply(message, html, legacy, markup)
 
     def _acc(self, pid):
         try:
@@ -1031,11 +1063,322 @@ class DotaStatsMod(loader.Module):
         acc = self._acc(account_id)
         return (
             self._btn_row(
-                self._url_btn("<tg-emoji emoji-id=5296358707976740392>🦸‍♂</tg-emoji> Все герои", f"https://www.opendota.com/players/{acc}/heroes", "primary"),
-                self._url_btn("<tg-emoji emoji-id=5818715087237549366>👤</tg-emoji> Профиль", self._player_opendota_url(acc), "success"),
+                self._url_btn('<tg-emoji emoji-id="5296358707976740392">🦸‍♂</tg-emoji> Все герои', f"https://www.opendota.com/players/{acc}/heroes", "primary"),
+                self._url_btn('<tg-emoji emoji-id="5818715087237549366">👤</tg-emoji> Профиль', self._player_opendota_url(acc), "success"),
             )
-            + self._btn_row(self._copy_btn("<tg-emoji emoji-id=5408946052961170713>📋</tg-emoji> Скопировать имя героя", str(hero_name)))
+            + self._btn_row(self._copy_btn('<tg-emoji emoji-id="5408946052961170713">📋</tg-emoji> Скопировать имя героя', str(hero_name)))
+            + self.CLOSE_MARK
         )
+
+    CLOSE_MARK = "<!--OPENDOTA_CLOSE-->"
+    CLOSE_DATA = "opendota_close"
+
+    def _close_btn(self, key: str = None) -> str:
+        data = f"{self.CLOSE_DATA}:{key}" if key else self.CLOSE_DATA
+        return self._tg_btn("<tg-emoji emoji-id=5210952531676504517>❌</tg-emoji> Закрыть", "callback_data", "danger", data=data)
+
+    _TOKEN_RE = re.compile(r"^\d{6,}:[A-Za-z0-9_-]{30,}$")
+
+    def _get_bot_token(self, report: list = None):
+        """Ищет токен inline-бота разными способами (зависит от лоадера). report — для диагностики."""
+        def note(x):
+            if report is not None:
+                report.append(x)
+
+        inline = getattr(self, "inline", None)
+        note(f"self.inline: {type(inline).__name__ if inline is not None else 'нет'}")
+
+        cands = []
+        if inline is not None:
+            for name in ("bot", "_bot"):
+                bot = getattr(inline, name, None)
+                note(f"inline.{name}: {type(bot).__name__ if bot is not None else 'нет'}")
+                tok = getattr(bot, "token", None)
+                if tok:
+                    cands.append((f"inline.{name}.token", tok))
+            for name in ("bot_token", "_token", "token"):
+                tok = getattr(inline, name, None)
+                if tok:
+                    cands.append((f"inline.{name}", tok))
+            try:
+                for k, v in vars(inline).items():
+                    if isinstance(v, str) and self._TOKEN_RE.match(v):
+                        cands.append((f"inline.{k}", v))
+            except Exception:
+                pass
+
+        db = getattr(self, "_db", None) or getattr(self, "db", None)
+        if db is not None:
+            for mod in ("hikka.inline", "heroku.inline", "geektg.inline", "inline"):
+                try:
+                    tok = db.get(mod, "bot_token", None)
+                except Exception:
+                    tok = None
+                if tok:
+                    cands.append((f"db[{mod}].bot_token", tok))
+
+        for src, tok in cands:
+            if isinstance(tok, str) and self._TOKEN_RE.match(tok):
+                note(f"токен найден: {src}")
+                return tok
+        note("токен не найден")
+        return None
+
+    async def _bot_api(self, token: str, method: str, payload: dict) -> dict:
+        try:
+            resp = await asyncio.to_thread(
+                requests.post,
+                f"https://api.telegram.org/bot{token}/{method}",
+                json=payload,
+                timeout=20,
+            )
+            return resp.json()
+        except Exception as e:
+            return {"ok": False, "description": f"{type(e).__name__}: {e}"}
+
+    async def _bot_username(self, token: str):
+        cached = self.__dict__.get("_bot_uname")
+        if cached:
+            return cached
+        name = getattr(getattr(self, "inline", None), "bot_username", None)
+        if not name:
+            data = await self._bot_api(token, "getMe", {})
+            name = (data.get("result") or {}).get("username")
+        if name:
+            self._bot_uname = name
+        return name
+
+
+    def _close_map(self) -> dict:
+        m = self.__dict__.get("_close_map_cache")
+        if m is None:
+            try:
+                m = dict(self.get("close_map", {}) or {})
+            except Exception:
+                m = {}
+            self._close_map_cache = m
+        return m
+
+    def _close_map_put(self, key, chat_id, msg_id):
+        m = self._close_map()
+        m[str(key)] = [chat_id, msg_id]
+        while len(m) > 300:
+            m.pop(next(iter(m)))
+        try:
+            self.set("close_map", m)
+        except Exception:
+            pass
+
+    async def _send_rich_via_inline(self, message, html: str, delete_original: bool = True):
+        """Отправляет rich-сообщение через inline-бота (как inline-формы): работает в любом чате,
+        а callback-кнопка «Закрыть» разрешена. Возвращает (сообщение, None) или (None, текст ошибки)."""
+        key = None
+        try:
+            chat_id = getattr(message, "chat_id", None)
+            fails = self.__dict__.setdefault("_inline_rich_fail", {})
+            if time.time() - fails.get(chat_id, 0) < 600:
+                return None, self.__dict__.get("_last_inline_error", "недавно уже не получилось")
+
+            token = self._get_bot_token()
+            if not token:
+                return None, "не найден токен inline-бота"
+            uname = await self._bot_username(token)
+            if not uname:
+                return None, "не удалось узнать юзернейм бота"
+
+            key = "".join(__import__("random").choices("abcdefghijklmnopqrstuvwxyz0123456789", k=10))
+            html = html.replace(self.CLOSE_MARK, self._btn_row(self._close_btn(key)))
+            self.__dict__.setdefault("_rich_pending", {})[key] = html
+
+            results = await self._client.inline_query(uname, f"{self.INLINE_CMD} {key}", entity=chat_id)
+            if not results:
+                raise RuntimeError(self.__dict__.get("_last_inline_error") or "бот не ответил на inline-запрос")
+
+            reply_to = None
+            reply = getattr(message, "reply_to", None)
+            if reply is not None and getattr(reply, "forum_topic", False):
+                reply_to = getattr(reply, "reply_to_top_id", None) or reply.reply_to_msg_id
+
+            sent = await results[0].click(chat_id, reply_to=reply_to)
+            try:
+                self._close_map_put(key, chat_id, sent.id)
+            except Exception:
+                pass
+            if delete_original:
+                try:
+                    await message.delete()
+                except Exception:
+                    pass
+            return sent, None
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            logger.warning("OpenDota: rich via inline failed: %s", err)
+            self._last_inline_error = err
+            try:
+                self.__dict__.setdefault("_inline_rich_fail", {})[getattr(message, "chat_id", None)] = time.time()
+            except Exception:
+                pass
+            return None, err
+        finally:
+            if key:
+                self.__dict__.get("_rich_pending", {}).pop(key, None)
+
+    INLINE_CMD = "opendota_rich"
+
+    async def client_ready(self, *args, **kwargs):
+        """Прячем служебный inline-обработчик из списка команд модуля (.help), но только если он уже
+        надёжно зарегистрирован в общем диспетчере — иначе оставляем как есть, чтобы ничего не сломать."""
+        try:
+            am = getattr(self, "allmodules", None) or getattr(getattr(self, "inline", None), "_allmodules", None)
+            global_h = getattr(am, "inline_handlers", None)
+            mine_h = getattr(self, "inline_handlers", None)
+            if (
+                isinstance(global_h, dict)
+                and isinstance(mine_h, dict)
+                and global_h is not mine_h
+                and global_h.get(self.INLINE_CMD) is not None
+            ):
+                mine_h.pop(self.INLINE_CMD, None)
+        except Exception as e:
+            logger.info("OpenDota: не удалось скрыть служебный обработчик: %s", e)
+
+    @_inline_handler()
+    async def opendota_rich_inline_handler(self, query):
+        key = (getattr(query, "args", None) or "").strip()
+        html = self.__dict__.get("_rich_pending", {}).get(key)
+        if not html:
+            return
+        qid = getattr(query, "id", None) or getattr(getattr(query, "inline_query", None), "id", None)
+        token = self._get_bot_token()
+        if not qid or not token:
+            return
+
+        async def answer(content_html):
+            return await self._bot_api(token, "answerInlineQuery", {
+                "inline_query_id": qid,
+                "cache_time": 0,
+                "is_personal": True,
+                "results": [{
+                    "type": "article",
+                    "id": key,
+                    "title": "OpenDota",
+                    "input_message_content": {"rich_message": {"html": content_html}},
+                }],
+            })
+
+        data = await answer(html)
+        if not data.get("ok"):
+            plain = re.sub(r"<tg-emoji[^>]*>(.*?)</tg-emoji>", r"\1", html, flags=re.S)
+            data = await answer(plain)
+        if not data.get("ok"):
+            self._last_inline_error = data.get("description") or str(data)
+            logger.warning("OpenDota: answerInlineQuery failed: %s", self._last_inline_error)
+        return None
+
+    async def _delete_checked(self, chat, msg_id) -> bool:
+        """Удаляет сообщение юзерботом и проверяет, что оно реально было удалено."""
+        res = await self._client.delete_messages(chat, [msg_id])
+        items = res if isinstance(res, (list, tuple)) else [res]
+        return sum(getattr(r, "pts_count", 0) or 0 for r in items) > 0
+
+    async def _answer_call(self, call, text: str, alert: bool = False):
+        for kw in ({"show_alert": alert}, {"alert": alert}):
+            try:
+                return await call.answer(text, **kw)
+            except TypeError:
+                continue
+            except Exception:
+                return
+
+    @_callback_handler()
+    async def opendota_close_callback_handler(self, call):
+        data = getattr(call, "data", None) or ""
+        if data != self.CLOSE_DATA and not data.startswith(self.CLOSE_DATA + ":"):
+            return
+        key = data.split(":", 1)[1] if ":" in data else None
+        logger.info("OpenDota: close pressed")
+        user = getattr(call, "from_user", None)
+        owners = {
+            getattr(self, "tg_id", None),
+            getattr(self, "_tg_id", None),
+            getattr(self._client, "tg_id", None),
+            getattr(self._client, "_tg_id", None),
+        }
+        try:
+            owners.add((await self._client.get_me()).id)
+        except Exception:
+            pass
+        owners.discard(None)
+        chat = getattr(getattr(call, "message", None), "chat", None)
+        is_private = str(getattr(chat, "type", "")).lower().endswith("private")
+        if user and owners and user.id not in owners and not is_private:
+            return await self._answer_call(
+                call, f"Это не твоё сообщение (нажал {user.id}, владелец {sorted(owners)})", alert=True
+            )
+
+        errors = []
+        deleted = False
+
+        msg = getattr(call, "message", None)
+        if msg is not None:
+            try:
+                await msg.delete()
+                deleted = True
+            except Exception as e:
+                errors.append(f"bot: {e}")
+
+        if not deleted and key:
+            target = self._close_map().get(key)
+            if target:
+                try:
+                    if await self._delete_checked(target[0], target[1]):
+                        deleted = True
+                    else:
+                        errors.append("сообщение уже удалено или не найдено")
+                except Exception as e:
+                    errors.append(f"{e}")
+            else:
+                errors.append("нет записи об этом сообщении")
+
+        inline_id = getattr(call, "inline_message_id", None)
+        if not deleted and inline_id:
+            try:
+                from telethon import utils as tl_utils
+                mid, peer, _dc = tl_utils.resolve_inline_message_id(inline_id)
+                targets = []
+                targets.append(peer)
+                for t in targets:
+                    try:
+                        if await self._delete_checked(t, mid):
+                            deleted = True
+                            break
+                    except Exception as e:
+                        errors.append(f"{t}: {e}")
+            except Exception as e:
+                errors.append(f"inline: {e}")
+
+        if not deleted:
+            try:
+                await call.delete()
+                deleted = True
+            except Exception as e:
+                errors.append(f"call: {e}")
+
+        if not deleted:
+            logger.info("OpenDota: close failed: %s", errors)
+            return await self._answer_call(call, "Не получилось удалить сообщение 😡\n" + "\n".join(errors)[:150], alert=True)
+        await self._answer_call(call, "")
+
+    def _hero_inline_markup(self, account_id):
+        """Те же кнопки, но обычные inline — для режима без rich."""
+        acc = self._acc(account_id)
+        return [
+            [
+                self._btn("🦸‍♂ Все герои", style="primary", url=f"https://www.opendota.com/players/{acc}/heroes"),
+                self._btn("👤 Профиль", style="success", url=self._player_opendota_url(acc)),
+            ],
+            [self._btn("❌ Закрыть", style="danger", action="close")],
+        ]
 
     def _hero_html(self, icon, name, period, games, wins, losses, wr, wr_color, kda, kda_label, buttons=""):
         return (
@@ -1051,6 +1394,199 @@ class DotaStatsMod(loader.Module):
             + buttons
         )
 
+    _HERO_ALIASES = {
+        "Anti-Mage": ["am", "antimage", "anti mage", "магина", "ам", "антимаг", "анти маг", "анти-маг"],
+        "Axe": ["топор", "акс", "axe", "акс ту акс", "акстуакс"],
+        "Juggernaut": ["джагер", "джаггер", "джаггернаут", "джаг", "юрнеро"],
+        "Pudge": ["пудж", "пудже", "мясник", "butcher", "бутчер"],
+        "Invoker": ["инвокер", "инвок", "карл", "carl"],
+        "Bane": ["бейн", "бэйн"],
+        "Bloodseeker": ["bs", "seeker", "blood", "бс", "бладсикер", "блудсикер", "кровавый", "сикер"],
+        "Crystal Maiden": ["cm", "crystal", "rylai", "цм", "кристалка", "кристал", "кристал мейден", "кристал мэйден", "рилай"],
+        "Drow Ranger": ["drow", "traxex", "дровка", "дроу", "дров", "дроу рейнджер", "траксес", "траксэс"],
+        "Earthshaker": ["es", "shaker", "earth shaker", "ес", "шейкер", "ершейкер", "ертшейкер", "старый бог", "тотем", "бревно"],
+        "Mirana": ["potma", "мирана", "мира", "принцесса", "потма"],
+        "Morphling": ["morph", "морф", "морфа", "морфлинг", "морфлинга"],
+        "Shadow Fiend": ["sf", "nevermore", "shadowfiend", "сф", "шадоу фиенд", "шэдоу фиенд", "шадоу финд", "невермор", "шф"],
+        "Phantom Lancer": ["pl", "lancer", "phantomlancer", "пл", "ланс", "лансер", "фантом лансер", "фантомлансер"],
+        "Puck": ["пак", "пук", "пукичь"],
+        "Razor": ["рейзор", "разор", "рэйзор", "бритва"],
+        "Sand King": ["sk", "sandking", "ск", "сэнд кинг", "сенд кинг", "сандкинг", "песок", "скорпион"],
+        "Storm Spirit": ["storm", "stormspirit", "шторм", "шторм спирит", "штормспирит"],
+        "Sven": ["свен", "свена", "скитер"],
+        "Tiny": ["тини", "тайни"],
+        "Vengeful Spirit": ["vs", "vengeful", "вс", "венга", "венджфул"],
+        "Windranger": ["wr", "windrunner", "wind ranger", "wind runner", "вр", "виндрейнджер", "виндранер", "виндранджер", "виндренжер", "виндраннер", "лучница", "виндра"],
+        "Zeus": ["зевс", "зус", "зевса"],
+        "Kunkka": ["kunka", "admiral", "кунка", "кункка", "рохего", "адмирал"],
+        "Lina": ["лина", "лину"],
+        "Lion": ["лион", "лайон", "лев", "лиона"],
+        "Shadow Shaman": ["shaman", "shadowshaman", "rhasta", "шаман", "шадоу шаман", "шэдоу шаман", "шадоушаман", "шш", "раста"],
+        "Slardar": ["слардар", "слардара"],
+        "Tidehunter": ["tide", "tidehunter", "тайд", "тайдик", "тайдхантер", "тайд хантер", "тайдхантера", "тайда"],
+        "Witch Doctor": ["wd", "witchdoctor", "вд", "витч доктор", "вич доктор", "витчдоктор", "вичдоктор", "колдун", "вич", "сыншлюхи", "сын шлюхи"],
+        "Lich": ["лич", "лича"],
+        "Riki": ["рики", "рикки", "крыса", "инвизная крыса"],
+        "Enigma": ["энигма", "энигму", "катя возьми телефон", "катявозьмителефон", "поня"],
+        "Tinker": ["tk", "тинкер", "тинкера", "пидорас"],
+        "Sniper": ["снайпер", "снайп", "снайпера", "снайпу"],
+        "Necrophos": ["necrolyte", "некрофос", "некр", "некро", "некрик", "некрофил", "некрофоса", "некролит"],
+        "Warlock": ["wl", "варлок", "вл", "варлока"],
+        "Beastmaster": ["bm", "beast", "бист", "бистмастер", "бм", "бист мастер", "бистмастера"],
+        "Queen of Pain": ["qop", "queen", "akasha", "qoP", "квин", "квин оф пейн", "квинофпейн", "акаша"],
+        "Venomancer": ["venom", "веном", "веномансер", "веномансера"],
+        "Faceless Void": ["fv", "void", "facelessvoid", "фв", "войд", "воид", "фейслес войд", "фейслесс войд", "фейслесвойд", "фейслес", "фейслесс"],
+        "Wraith King": ["wk", "wraith", "wraithking", "skeleton king", "skeletonking", "вк", "врейс кинг", "рейс кинг", "врейт кинг", "врейскинг", "скелетон кинг", "скелет", "скелетон", "папичь", "папаня"],
+        "Death Prophet": ["dp", "deathprophet", "banshee", "дп", "дэт профет", "дет профет", "дэс профет", "дедпрофет", "банша", "ведьма"],
+        "Phantom Assassin": ["pa", "phantomassassin", "mortred", "па", "фантом ассасин", "фантомассасин", "фантом асасин", "фантомка", "мортред"],
+        "Pugna": ["пугна", "пугну"],
+        "Templar Assassin": ["ta", "templar", "templarassassin", "lanaya", "та", "темплар", "темплар ассасин", "темпларка", "ланая", "темпларассасин"],
+        "Viper": ["вайпер", "вайп", "вайпера"],
+        "Luna": ["луна", "луну"],
+        "Dragon Knight": ["dk", "dragon", "dragonknight", "дк", "дракон", "драгон", "драгон найт", "драгонкнайт", "драконайт"],
+        "Dazzle": ["даззл", "дазл", "дазла", "даззла"],
+        "Clockwerk": ["cw", "clock", "clockwork", "клок", "клокверк", "клокворк", "клокверка", "часы", "клокв"],
+        "Leshrac": ["lesh", "лешрак", "леший", "лешрака"],
+        "Nature's Prophet": ["np", "furion", "prophet", "natures prophet", "naturesprophet", "нп", "фурион", "фура", "профет", "нейчерс профет", "нейчер профет", "нэйчерс профет", "фурион по фарму чемпион", "фурионпофармучемпион", "фпфч"],
+        "Lifestealer": ["ls", "naix", "life stealer", "лс", "найкс", "лайфстилер", "лайфстиллер", "лайф стилер", "лайфстилера", "лайфстил", "дурачьё", "ликс"],
+        "Dark Seer": ["ds", "seer", "darkseer", "дс", "сир", "дарк сир", "дарксир", "дарк сер", "дарксер", "дарксира"],
+        "Clinkz": ["bone fletcher", "bonefletcher", "клинкз", "клинкс", "клинкза", "бонфлетчер"],
+        "Omniknight": ["omniknight", "омник", "омнинайт", "омни найт", "омникнайт", "омника"],
+        "Enchantress": ["ench", "enchant", "энча", "энчи", "энчантресс", "энчантрес", "энчантресса", "энчантресу", "олень"],
+        "Huskar": ["husk", "хускар", "хаск", "хаскарл", "хускара", "хаскар"],
+        "Night Stalker": ["ns", "nstalker", "nightstalker", "нс", "найт сталкер", "найтсталкер", "сталкер", "ночной", "ночник", "найт трахер", "найттрахер", "найт сосинг", "найтсосинг"],
+        "Broodmother": ["brood", "spider", "бруд", "бруда", "бруд мазер", "бродмазер", "брудмазер", "паук", "паучиха", "брудское", "за брудское", "забрудское"],
+        "Bounty Hunter": ["bh", "bounty", "bountyhunter", "бх", "баунти", "баунти хантер", "баунтихантер", "баунти хантера"],
+        "Weaver": ["weaver", "вивер", "вивера", "жук"],
+        "Jakiro": ["jakiro", "джакиро", "джакира"],
+        "Batrider": ["bat", "batrider", "бэт", "батрайдер", "бэтрайдер", "батрайдера", "бэтрайдера"],
+        "Chen": ["chen", "чен", "чена", "член"],
+        "Spectre": ["spectra", "спектра", "спектр", "спектру"],
+        "Doom": ["doombringer", "дум", "думбрингер", "дума", "задумался"],
+        "Ancient Apparition": ["aa", "ancient", "ancientapparition", "аа", "древний", "анциент апарейшн", "анциент аппарейшн", "анциент апариш", "анциент апарэйшн", "энсиент апарейшн"],
+        "Ursa": ["урса", "урсу", "медведь"],
+        "Spirit Breaker": ["sb", "spiritbreaker", "bara", "barathrum", "сб", "бара", "баратрум", "спирит брейкер", "спиритбрейкер", "спирит бр", "пиво", "хочу пиво", "хочупиво", "бару"],
+        "Gyrocopter": ["gyro", "gyrocopter", "гиро", "гира", "гирик", "гирокоптер", "гирокоптера", "гироскоп"],
+        "Alchemist": ["alchemist", "алхим", "алхимик", "алхимика", "алкаш"],
+        "Silencer": ["силенсер", "силенс", "сайленсер", "сайленс", "сайленсера", "силенсера"],
+        "Outworld Destroyer": ["od", "outworld devourer", "outworlddevourer", "outworld devastator", "devastator", "ow", "од", "аутворлд", "аутворлд дестроер", "аутворлд девоуэр", "аутворлд девастатор", "оув", "оуд", "аутворлд девастатор", "говно"],
+        "Lycan": ["lycan", "ликан", "ликана", "волк", "бешаная псина", "бешанаяпсина", "баря"],
+        "Brewmaster": ["brew", "брю", "брюмастер", "брюмастера", "брювмастер", "панда", "пивное пузо", "пивноепузо"],
+        "Shadow Demon": ["sd", "shadowdemon", "сд", "шд", "шадоу демон", "шэдоу демон", "шадов демон", "шадоудемон", "демон"],
+        "Lone Druid": ["ld", "lonedruid", "lone", "druid", "лд", "друид", "лон друид", "лоун друид", "лондруид", "лоундруид", "друида"],
+        "Chaos Knight": ["ck", "chaos", "chaosknight", "хаос", "хаос найт", "кейос найт"],
+        "Meepo": ["мипо", "мепо", "мипа", "мипо", "мипо не герой", "мипонегерой", "meeponegeroi"],
+        "Treant Protector": ["treant", "treantprotector", "tprotector", "трент", "трэнт", "трент протектор", "трентпротектор", "дерево", "трента"],
+        "Ogre Magi": ["ogre", "ogremagi", "огр", "огр маги", "огр маг", "огрмаги", "огра", "огрыч"],
+        "Undying": ["андаинг", "андаин", "андайинг", "андаинга", "зомби"],
+        "Rubick": ["rubik", "рубик", "рубика", "сайвол", "рубикс"],
+        "Disruptor": ["dis", "disrupt", "дизраптор", "дисраптор", "дис", "дизрап", "дисраптер", "дизраптер", "дизраптора", "дисраптора"],
+        "Nyx Assassin": ["nyx", "nyxassassin", "никс", "никс ассасин", "никсассасин", "никса", "ныкс", "нюкс", "усатый жук", "stray228", "усатыйжук"],
+        "Naga Siren": ["naga", "nagasiren", "siren", "нага", "нага сирена", "нагасирена", "сирена", "нагу", "вичблэйд", "вичь блэйд"],
+        "Keeper of the Light": ["kotl", "keeper", "keeperofthelight", "кол", "котл", "кипер", "кеепер", "киппер", "кипер оф зе лайт", "кеепер оф зе лайт", "кипера"],
+        "Io": ["wisp", "ио", "виспа", "вспышка", "виспик"],
+        "Visage": ["визаж", "визажа"],
+        "Slark": ["сларк", "слаарк", "слэрк", "слорк", "слака", "слурк", "слака", "дахак", "режу раков", "режураков"],
+        "Medusa": ["medu", "meduza", "медуза", "медузу"],
+        "Troll Warlord": ["troll", "trollwarlord", "tw", "тв", "трол", "тролль", "тролл", "тролль варлорд", "тролл варлорд", "троль", "тролльвар", "тролля"],
+        "Centaur Warrunner": ["centaur", "cent", "centaurwarrunner", "кент", "кентавр", "центаур", "кентавр варраннер", "центавр варраннер", "кентавра"],
+        "Magnus": ["mag", "магнус", "магн", "магнуса", "магнусу", "носорог"],
+        "Timbersaw": ["timber", "tim", "тимбер", "тим", "тимберсо", "тимберсав", "тимберсау", "тимбер со", "тимбера", "пила", "бензопила"],
+        "Bristleback": ["bb", "bristle", "бб", "бристл", "бристлбек", "бристлбэк", "бристл бэк", "бристл бек", "бристлбэка", "бристля", "туз", "кабан"],
+        "Tusk": ["таск", "тус", "туск", "туска", "морж"],
+        "Skywrath Mage": ["sky", "skywrath", "skywrathmage", "sm", "скай", "скайрас", "скайвраф", "скайвратч", "скайрат", "скай мейдж", "скайрас маг", "скайрас мейдж", "скайвраф маг", "скайвраф мейдж", "скайвратч мейдж"],
+        "Abaddon": ["aba", "абаддон", "абадон", "аба", "абаддона", "абаддон", "абаддонн"],
+        "Elder Titan": ["et", "eldertitan", "elder", "ет", "элдер", "элдер титан", "элдертитан", "элдер тайтан", "старый титан", "титан", "элдера", "сисян"],
+        "Legion Commander": ["lc", "legion", "legioncommander", "лк", "легион", "легион командер", "легион коммандер", "легион командир", "легионка", "легиона"],
+        "Techies": ["текис", "текиз", "техис", "техайз", "ща начнётся", "щаначнётся", "марк"],
+        "Ember Spirit": ["ember", "emberspirit", "эмбер", "эмбир", "эмбэр", "эмбер спирит", "эмберспирит", "эмбера", "эмберка", "огонька"],
+        "Earth Spirit": ["earthspirit", "earth", "эрт", "эрт спирит", "эртспирит", "земля спирит", "камень", "эсп", "эрта", "ерф", "ерфа", "эрфа", "эрф"],
+        "Underlord": ["pit lord", "pitlord", "ul", "андерлорд", "андер лорд", "ундерлорд", "пит лорд", "питлорд", "лорд", "андерлорда"],
+        "Terrorblade": ["tb", "terror", "terrorblade", "тб", "террор", "терор", "террорблейд", "терроблейд", "террорблэйд", "террор блейд", "терроблэйд", "тереблейд", "террорблейда", "яторо"],
+        "Phoenix": ["phenix", "феникс", "фоникс", "фениска", "феникса", "птица"],
+        "Oracle": ["orc", "оракул", "оракула", "оракл", "оракла"],
+        "Winter Wyvern": ["ww", "wyvern", "winterwyvern", "вв", "винтер", "винтер вайверн", "винтервайверн", "винтер виверн", "виверна", "вайверн", "виверн", "винтер вивирн"],
+        "Arc Warden": ["arc", "aw", "arcwarden", "арк", "арка", "арк варден", "аркварден", "арк вардэн", "арк вардена", "аркварден"],
+        "Monkey King": ["mk", "monkey", "monkeyking", "мк", "манки", "манки кинг", "манкикинг", "манкей", "манкей кинг", "обезьяна", "манки кинга"],
+        "Dark Willow": ["dw", "willow", "darkwillow", "дв", "виллоу", "вилоу", "виллоа", "дарк виллоу", "дарквиллоу", "дарк вилоу", "виллоу"],
+        "Pangolier": ["pango", "панго", "пангольер", "пангол", "пангалер", "панголиер", "панголь", "панголин", "пангольера", "пангольеру"],
+        "Grimstroke": ["grim", "грим", "гримсток", "гримстрок", "гримсторк", "гримстроук", "гримстоук", "гримстока"],
+        "Hoodwink": ["hood", "hw", "худвинк", "худ", "худвик", "худвинка", "хутвинк", "худвинку", "белка"],
+        "Void Spirit": ["voidspirit", "vspirit", "войд спирит", "войдспирит", "воид спирит", "вспирит", "войд спирита"],
+        "Snapfire": ["snap", "снап", "снапфаер", "снапфайер", "снапфайр", "снэпфайр", "снэп", "снепфайр", "бабка", "снапы"],
+        "Mars": ["марс", "марса"],
+        "Dawnbreaker": ["dawn", "dawnbreaker", "даун", "доунбрейкер", "даунбрейкер", "домбрейкер", "домбрейк", "дон брейкер", "доунбрейк", "молот", "рассвет"],
+        "Marci": ["марси", "мерси", "марсик"],
+        "Primal Beast": ["pb", "primal", "primalbeast", "пб", "примал", "примал бист", "прималбист", "примала"],
+        "Muerta": ["муэрта", "муерта", "мюерта", "мьюерта"],
+        "Largo": ["ларго", "ларга", "певец", "лягушатник"],
+        "Kez": ["кез", "кеза"],
+        "Ringmaster": ["ring", "rm", "ringmaster", "рм", "ринг", "рингмастер", "ринг мастер", "ринмастер", "цирк", "рингмастера"],
+        "Bex & Bogg": ["bex", "bogg", "bex and bogg", "bex bogg", "бекс", "бог", "бекс и бог", "бекс бог", "бекс энд бог", "бекс боог", "бекса"],
+    }
+
+    @classmethod
+    def _hero_alias_map(cls) -> dict:
+        """нормализованный алиас -> каноническое имя (собирается один раз)."""
+        cached = cls.__dict__.get("_hero_alias_cache")
+        if cached is not None:
+            return cached
+        amap = {}
+        for canon, aliases in cls._HERO_ALIASES.items():
+            for a in [canon, *aliases]:
+                key = cls._norm_hero(a)
+                if key:
+                    amap.setdefault(key, canon)
+        cls._hero_alias_cache = amap
+        return amap
+
+    @staticmethod
+    def _norm_hero(text: str) -> str:
+        """lower-case + убираем всё кроме букв/цифр: "Nature's Prophet" -> "naturesprophet"."""
+        return re.sub(r"[^a-z0-9а-яё]", "", str(text).lower().replace("&", "and"))
+
+    def _find_hero(self, query: str):
+        """Ищет героя по имени. Сначала точное совпадение (как в словаре), потом алиасы, потом частичное."""
+        q = self._norm_hero(query)
+        if not q:
+            return None, None
+
+        norm_map = {hid: self._norm_hero(name) for hid, name in self.heroes.items()}
+
+        for hid, n in norm_map.items():
+            if n == q:
+                return hid, self.heroes[hid]
+
+        alias = self._hero_alias_map().get(q)
+        if alias:
+            an = self._norm_hero(alias)
+            for hid, n in norm_map.items():
+                if n == an:
+                    return hid, self.heroes[hid]
+
+        def pick(cands):
+            if not cands:
+                return None
+            hid = min(cands, key=lambda h: len(self.heroes[h]))
+            return hid, self.heroes[hid]
+
+        prefix = [h for h, n in norm_map.items() if n.startswith(q)]
+        if prefix:
+            return pick(prefix)
+
+        word_prefix = [
+            h for h, name in self.heroes.items()
+            if any(self._norm_hero(w).startswith(q) for w in re.split(r"[\s\-]+", name))
+        ]
+        if word_prefix:
+            return pick(word_prefix)
+
+        contains = [h for h, n in norm_map.items() if q in n]
+        if contains:
+            return pick(contains)
+
+        return None, None
+
     @loader.command(
         en_doc="- hero stats: last 20 games or all-time with -all",
         ru_doc="- статистика героя: последние 20 игр или вся с -all",
@@ -1065,27 +1601,10 @@ class DotaStatsMod(loader.Module):
             )
 
         parts = args.split()
-        hero_query = parts[0].lower()
-        mode_all = "-all" in parts
+        mode_all = any(p.lower() == "-all" for p in parts)
+        hero_query = " ".join(p for p in parts if p.lower() != "-all").strip()
 
-        hero_id = None
-        hero_name = None
-
-
-        for hid, name in self.heroes.items():
-            if name.lower() == hero_query:
-                hero_id, hero_name = hid, name
-                break
-
-
-        if not hero_id:
-            candidates = [
-                (hid, name)
-                for hid, name in self.heroes.items()
-                if hero_query in name.lower()
-            ]
-            if candidates:
-                hero_id, hero_name = min(candidates, key=lambda x: len(x[1]))
+        hero_id, hero_name = self._find_hero(hero_query)
 
         hero_icon = self.hero_emojis.get(hero_name, "")
 
@@ -1141,7 +1660,7 @@ class DotaStatsMod(loader.Module):
                     hero_icon, hero_name, "Вся статистика",
                     games, wins, losses, total_wr, total_wr_color,
                     f"{avg_k} / {avg_d} / {avg_a}", "Средний KDA (≈100 игр)",
-                ))
+                ), markup=self._hero_inline_markup(account_id))
 
             matches = await self._get_json_async(
                 f"/players/{account_id}/matches",
@@ -1179,7 +1698,7 @@ class DotaStatsMod(loader.Module):
                 hero_icon, hero_name, "Последние 20 игр",
                 total, wins, losses, recent_wr, recent_wr_color,
                 f"{avg_k} / {avg_d} / {avg_a}", "Средний KDA",
-            ))
+            ), markup=self._hero_inline_markup(account_id))
 
         except Exception as e:
             return await self._rich(message, self._rich_note(f"Ошибка hero: {escape(str(e))}"))
@@ -1515,7 +2034,6 @@ class DotaStatsMod(loader.Module):
             await utils.answer(target, f'<tg-emoji emoji-id="5390972675684337321">🤐</tg-emoji> Ошибка: {e}')
 
     def _get_match_data(self, match_id: str):
-        # OpenDota без ключа пускает ~60 запросов в минуту: при лимите (429) ждём и повторяем
         last_error = None
         for attempt in range(4):
             try:
@@ -1705,7 +2223,7 @@ class DotaStatsMod(loader.Module):
         loser_idx = _best([j for j, pl in enumerate(players) if not _won(pl)])
         mvp_text = ""
         loser_text = ""
-        icon_budget = [60]  # максимум премиум-эмодзи предметов на всё сообщение
+        icon_budget = [60]  
 
         for idx, p in enumerate(players):
             hero_name = self.heroes.get(p["hero_id"], f"Unknown({p['hero_id']})")
